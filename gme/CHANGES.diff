@@ -1,0 +1,242 @@
+--- a/gme/Ay_Emu.cpp
++++ b/gme/Ay_Emu.cpp
+@@ -95,15 +95,22 @@
+ 	return 0;
+ }
+ 
++// gme.demuxer: a text may be cut short by the end of the file, was read past it
++static void copy_ay_text( Ay_Emu::file_t const& file, char* out, byte const* in )
++{
++	if ( in )
++		Gme_File::copy_field_( out, (char const*) in, (int) min( (long) Gme_File::max_field_, (long) (file.end - in) ) );
++}
++
+ static void copy_ay_fields( Ay_Emu::file_t const& file, track_info_t* out, int track )
+ {
+-	Gme_File::copy_field_( out->song, (char const*) get_data( file, file.tracks + track * 4, 1 ) );
++	copy_ay_text( file, out->song, get_data( file, file.tracks + track * 4, 1 ) );
+ 	byte const* track_info = get_data( file, file.tracks + track * 4 + 2, 6 );
+ 	if ( track_info )
+ 		out->length = get_be16( track_info + 4 ) * (1000L / 50); // frames to msec
+ 
+-	Gme_File::copy_field_( out->author,  (char const*) get_data( file, file.header->author, 1 ) );
+-	Gme_File::copy_field_( out->comment, (char const*) get_data( file, file.header->comment, 1 ) );
++	copy_ay_text( file, out->author,  get_data( file, file.header->author, 1 ) );
++	copy_ay_text( file, out->comment, get_data( file, file.header->comment, 1 ) );
+ }
+ 
+ blargg_err_t Ay_Emu::track_info_( track_info_t* out, int track ) const
+--- a/gme/ext/emu2413.c
++++ b/gme/ext/emu2413.c
+@@ -259,18 +259,31 @@
+ 
+ /* f_inp: input frequency. f_out: output frequencey, ch: number of channels */
+ OPLL_RateConv *OPLL_RateConv_new(double f_inp, double f_out, int ch) {
+-  OPLL_RateConv *conv = malloc(sizeof(OPLL_RateConv));
++  OPLL_RateConv *conv = calloc(1, sizeof(OPLL_RateConv));
+   int i;
+ 
++  /* gme.demuxer: the results weren't checked; NULL without memory */
++  if (conv == NULL)
++    return NULL;
+   conv->ch = ch;
+   conv->f_ratio = f_inp / f_out;
+-  conv->buf = malloc(sizeof(void *) * ch);
+-  for (i = 0; i < ch; i++) {
++  conv->buf = calloc(ch, sizeof(void *));
++  conv->sinc_table = malloc(sizeof(conv->sinc_table[0]) * SINC_RESO * LW / 2);
++  for (i = 0; conv->buf && i < ch; i++) {
+     conv->buf[i] = malloc(sizeof(conv->buf[0][0]) * LW);
++    if (conv->buf[i] == NULL)
++      break;
++  }
++  if (conv->buf == NULL || conv->sinc_table == NULL || i < ch) {
++    for (i = 0; conv->buf && i < ch; i++)
++      free(conv->buf[i]);
++    free(conv->buf);
++    free(conv->sinc_table);
++    free(conv);
++    return NULL;
+   }
+ 
+   /* create sinc_table for positive 0 <= x < LW/2 */
+-  conv->sinc_table = malloc(sizeof(conv->sinc_table[0]) * SINC_RESO * LW / 2);
+   for (i = 0; i < SINC_RESO * LW / 2; i++) {
+     const double x = (double)i / SINC_RESO;
+     if (f_out < f_inp) {
+@@ -1123,6 +1136,12 @@
+   opll->out_step = f_inp;
+   opll->inp_step = f_out;
+ 
++  /* gme.demuxer: OPLL_reset() keeps the converter, not to run out of memory */
++  if (opll->conv && opll->conv->f_ratio == f_inp / f_out) {
++    OPLL_RateConv_reset(opll->conv);
++    return;
++  }
++
+   if (opll->conv) {
+     OPLL_RateConv_delete(opll->conv);
+     opll->conv = NULL;
+--- a/gme/Fir_Resampler.cpp
++++ b/gme/Fir_Resampler.cpp
+@@ -112,7 +112,7 @@
+ 	step = stereo * (int) floor( fstep );
+ 
+ 	ratio_ = fstep;
+-	fstep = fmod( fstep, 1.0 );
++	fstep -= floor( fstep ); // gme.demuxer: was fmod( fstep, 1.0 ), which libnix lacks
+ 
+ 	double filter = (ratio_ < 1.0) ? 1.0 : 1.0 / ratio_;
+ 	double pos = 0.0;
+--- a/gme/Music_Emu.h
++++ b/gme/Music_Emu.h
+@@ -128,11 +128,11 @@
+ 	void set_equalizer( equalizer_t const& );
+ 
+ 	// Construct equalizer of given treble/bass settings
+-	static const equalizer_t make_equalizer( double treble, double bass )
++	// gme.demuxer: constexpr, so that no static constructors are needed
++	static constexpr equalizer_t make_equalizer( double treble, double bass )
+ 	{
+-	    const Music_Emu::equalizer_t e = { treble, bass,
++	    return equalizer_t { treble, bass,
+ 		0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+-	    return e;
+ 	}
+ 
+ 	// Equalizer settings for TV speaker
+--- a/gme/Nes_Namco_Apu.cpp
++++ b/gme/Nes_Namco_Apu.cpp
+@@ -114,7 +114,8 @@
+ 			do
+ 			{
+ 				// read wave sample
+-				int addr = wave_pos + osc_reg [6];
++				// gme.demuxer: wraps, was read past the end of reg
++				int addr = (wave_pos + osc_reg [6]) & 0xFF;
+ 				int sample = reg [addr >> 1] >> (addr << 2 & 4);
+ 				wave_pos++;
+ 				sample = (sample & 15) * volume;
+--- a/gme/Nsf_Emu.cpp
++++ b/gme/Nsf_Emu.cpp
+@@ -195,8 +195,9 @@
+ 	                        Nes_Vrc7_Apu::osc_count;
+ #endif
+ 
+-	apu_names.resize( count_total );
+-	apu_types.resize( count_total );
++	// gme.demuxer: the results weren't checked
++	RETURN_ERR( apu_names.resize( count_total ) );
++	RETURN_ERR( apu_types.resize( count_total ) );
+ 
+ 	int count = 0;
+ 	int wave_type_off = 0;
+--- a/gme/Sms_Apu.cpp
++++ b/gme/Sms_Apu.cpp
+@@ -211,7 +211,8 @@
+ 	last_time = 0;
+ 	latch = 0;
+ 
+-	if ( !feedback || !noise_width )
++	// gme.demuxer: the width is any byte in a damaged file
++	if ( !feedback || !noise_width || noise_width > 24 )
+ 	{
+ 		feedback = 0x0009;
+ 		noise_width = 16;
+--- a/gme/Vgm_Emu.cpp
++++ b/gme/Vgm_Emu.cpp
+@@ -104,7 +104,7 @@
+ 	in = get_gd3_pair( in, end, out->system );
+ 	in = get_gd3_pair( in, end, out->author );
+ 	in = get_gd3_str ( in, end, out->copyright );
+-	in = get_gd3_pair( in, end, out->dumper );
++	in = get_gd3_str ( in, end, out->dumper ); // gme.demuxer: has no Japanese one, the comment was lost
+ 	/*in =*/ get_gd3_str ( in, end, out->comment );
+ 	out->isUtf8 = 1;
+ }
+@@ -129,7 +129,9 @@
+ 		*size = 0;
+ 
+ 	long gd3_offset = get_le32( header().gd3_offset ) - 0x2C;
+-	if ( gd3_offset < 0 )
++	// gme.demuxer: offsets in the file are checked here and below, as adding
++	// a large one to a 32-bit pointer may wrap around
++	if ( gd3_offset < 0 || gd3_offset > data_end - data - header_size )
+ 		return 0;
+ 
+ 	byte const* gd3 = data + header_size + gd3_offset;
+@@ -374,7 +376,7 @@
+ 
+ 	// get loop
+ 	loop_begin = data_end;
+-	if ( get_le32( h.loop_offset ) )
++	if ( get_le32( h.loop_offset ) && get_le32( h.loop_offset ) < (unsigned long) new_size - offsetof (header_t,loop_offset) )
+ 		loop_begin = &data [get_le32( h.loop_offset ) + offsetof (header_t,loop_offset)];
+ 
+ 	set_voice_count( psg[0].osc_count );
+@@ -483,6 +485,8 @@
+ 	{
+ 		long data_offset = get_le32( header().data_offset );
+ 		check( data_offset );
++		if ( data_offset < 0 || data_offset > data_end - data - (long) offsetof (header_t,data_offset) )
++			return "Corrupt file";
+ 		if ( data_offset )
+ 			pos += data_offset + offsetof (header_t,data_offset) - 0x40;
+ 	}
+--- a/gme/Vgm_Emu_Impl.cpp
++++ b/gme/Vgm_Emu_Impl.cpp
+@@ -133,12 +133,21 @@
+ 			set_warning( "Stream lacked end event" );
+ 	}
+ 
++	// gme.demuxer: a loop without a delay in it would never return
++	vgm_time_t last_end = INT_MIN;
++
+ 	while ( vgm_time < end_time && pos < data_end )
+ 	{
+ 		switch ( *pos++ )
+ 		{
+ 		case cmd_end:
+ 			pos = loop_begin; // if not looped, loop_begin == data_end
++			if ( vgm_time == last_end )
++			{
++				set_track_ended();
++				pos = data_end;
++			}
++			last_end = vgm_time;
+ 			break;
+ 
+ 		case cmd_delay_735:
+@@ -329,7 +338,7 @@
+ 			long size = get_le32( pos + 2 );
+ 			pos += 6;
+ 
+-			if ( pos + size - 1 >= data_end )
++			if ( size < 0 || size > data_end - pos ) // gme.demuxer: may wrap around
+ 			{
+ 				set_track_ended();
+ 				set_warning( "cmd_data_block: Unexpected end of stream" );
+@@ -351,10 +360,10 @@
+ 				break;
+ 			}
+ 
+-			pcm_pos = pcm_data + pos [3] * 0x1000000L +
+-								 pos [2] * 0x10000L +
+-								 pos [1] * 0x100L +
+-								 pos [0];
++			// gme.demuxer: may wrap around
++			pcm_pos = data_end;
++			if ( get_le32( pos ) < (unsigned long) (data_end - pcm_data) )
++				pcm_pos = pcm_data + get_le32( pos );
+ 			pos += 4;
+ 			break;
+ 
+@@ -459,6 +468,8 @@
+ 			break;
+ 
+ 		case cmd_data_block:
++			if ( data_end - p < 7 || get_le32( p + 3 ) > (unsigned long) (data_end - p - 7) )
++				return; // gme.demuxer: was read past the end, may wrap around
+ 			p += 7 + get_le32( p + 3 );
+ 			break;
+ 
