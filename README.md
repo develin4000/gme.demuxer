@@ -1,2 +1,2 @@
 # gme.demuxer
-A Reggae demuxer based on game music emulator (libgme).
+A Reggae demuxer based on game music emulator : https://github.com/libgme/game-music-emu.
